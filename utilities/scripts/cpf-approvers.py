@@ -9,8 +9,8 @@ from collections import defaultdict
 
 # --- CSV formula injection guard (CWE-1236) ---------------------------------
 # Excel and Sheets execute a cell whose text starts with one of these
-# characters. Values below come from API data we do not control, so a crafted
-# name can run a formula when someone opens the export.
+# characters. Values below come from API/report data we do not control, so a
+# crafted name can run a formula when someone opens the export.
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -142,7 +142,7 @@ def export_hierarchy(cloud_type, output_file, management_account_id):
     resp = api.execute_query(CLOUD_HIERARCHY_QUERY, variables=json.dumps({"filters": filters}))
 
     with open(output_file, 'w', newline='') as csvfile:
-        writer = csv.writer(csvfile)
+        writer = csv.writer(csvfile, quoting=csv.QUOTE_ALL)
         writer.writerow(["scope", "scopeFriendlyName", "entryType", "resourceId", "owners"])
         for item in resp['data']['CloudHierarchyList']['items']:
             owners = ",".join([o['email'] for o in (item.get('owners') or []) if o.get('email')])

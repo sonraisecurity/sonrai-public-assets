@@ -4,6 +4,7 @@ import csv
 import json
 import os
 import re
+import signal
 import sys
 from datetime import datetime, timezone
 
@@ -11,8 +12,8 @@ from sonrai_api import api, logger
 
 # --- CSV formula injection guard (CWE-1236) ---------------------------------
 # Excel and Sheets execute a cell whose text starts with one of these
-# characters. Values below come from API data we do not control, so a crafted
-# name can run a formula when someone opens the export.
+# characters. Values below come from API/report data we do not control, so a
+# crafted name can run a formula when someone opens the export.
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
@@ -121,6 +122,107 @@ mutation unquarantineZombies($input: ChangeQuarantineStatusInput) {
 
 BATCH_SIZE = 50
 TABLE_MAX_ROWS = 50
+
+# Expected AWS identity ARN shape: arn:<partition>:<service>::<12-digit account>:<resource>
+# Region is always empty for IAM/STS identities (the same `::` the account-extraction
+# regex below relies on). Used to reject malformed ARNs or wrong-type identifiers
+# (e.g. an srn:... value) before they reach the quarantine mutation.
+IDENTITY_ARN_RE = re.compile(r"^arn:[^:]+:[^:]+::\d{12}:\S+$")
+
+# Guards on an operator-supplied --name-regex (CWE-400). The pattern is matched
+# against every identity name, so catastrophic backtracking stalls the whole
+# run. _SAFE_PATTERN_RE bounds the accepted vocabulary; _AMBIGUOUS_REPEAT_RE
+# rejects a quantified group whose body holds a quantifier or an alternation --
+# the (a+)+, (a|a)+ and (a{1,100}){1,100} shapes, all of which backtrack
+# exponentially. The inner `}` alternative is load-bearing: a bounded repeat
+# nests just as badly as an unbounded one, and (a{1,100}){1,100} took 5.2s on
+# a 27-character input against a check that looked for only * + and |.
+MAX_NAME_REGEX_LEN = 200
+_SAFE_PATTERN_RE = re.compile(r"\A[A-Za-z0-9 _.,:/@=+^$|()\[\]{}?*+-]+\Z")
+_AMBIGUOUS_REPEAT_RE = re.compile(r"\([^()]*(?:[*+}]|\|)[^()]*\)[*+{]")
+
+
+def is_valid_identity_arn(value):
+    """Return True if value is a well-formed AWS identity ARN."""
+    return bool(IDENTITY_ARN_RE.match(value))
+
+
+def compile_name_regex(pattern):
+    """Compile a user-supplied identity-name regex (case-sensitive).
+
+    Returns the compiled pattern, or None if pattern is falsy. Exits on an
+    invalid regex so the user gets immediate feedback rather than a traceback.
+    """
+    if not pattern:
+        return None
+    if len(pattern) > MAX_NAME_REGEX_LEN:
+        logger.error(
+            f"--name-regex is limited to {MAX_NAME_REGEX_LEN} characters "
+            f"(got {len(pattern)})"
+        )
+        sys.exit(1)
+    match = _SAFE_PATTERN_RE.match(pattern)
+    if match is None:
+        logger.error(
+            f"--name-regex '{pattern}' contains unsupported characters; "
+            f"allowed: letters, digits, space and _.,:/@=+^$|()[]{{}}?*+-"
+        )
+        sys.exit(1)
+    safe_pattern = match.group(0)
+    if _AMBIGUOUS_REPEAT_RE.search(safe_pattern):
+        logger.error(
+            f"--name-regex '{pattern}' repeats a group containing a quantifier "
+            f"or an alternation, which can backtrack catastrophically"
+        )
+        sys.exit(1)
+    try:
+        return re.compile(safe_pattern)
+    except re.error as e:
+        logger.error(f"Invalid --name-regex pattern '{pattern}': {e}")
+        sys.exit(1)
+
+
+class _RegexTimeout(Exception):
+    """Raised when a --name-regex match runs past NAME_REGEX_MATCH_TIMEOUT_SECS."""
+
+
+def _alarm_handler(signum, frame):
+    raise _RegexTimeout()
+
+
+# Per-match timeout for name_re.search() calls (CWE-400 guard). MAX_NAME_REGEX_LEN
+# above bounds pattern *length*, but catastrophic backtracking is driven by
+# nesting depth, not length -- "(((((a+)+)+)+)+)+$" is 19 characters and
+# already pathological, well within the 200-char budget. This is the guard
+# that actually stops a hang, regardless of how the pattern is shaped.
+NAME_REGEX_MATCH_TIMEOUT_SECS = 1
+
+
+def _safe_search(pattern, text):
+    """pattern.search(text), but exit with a clear error if it runs long.
+
+    signal.alarm is process-wide and Unix-only, consistent with every other
+    assumption this script already makes about where it runs. Calls are
+    sequential (one identity at a time, inside a list comprehension), so
+    each call setting and clearing its own alarm doesn't interfere with the
+    next. A timeout means the pattern itself is the problem, so this exits
+    the same way an invalid pattern does in compile_name_regex, rather than
+    silently skipping the identity and continuing.
+    """
+    old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+    signal.alarm(NAME_REGEX_MATCH_TIMEOUT_SECS)
+    try:
+        return pattern.search(text)
+    except _RegexTimeout:
+        logger.error(
+            f"--name-regex '{pattern.pattern}' took longer than "
+            f"{NAME_REGEX_MATCH_TIMEOUT_SECS}s matching {text!r} -- likely a "
+            "catastrophic-backtracking pattern; use a simpler --name-regex"
+        )
+        sys.exit(1)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_handler)
 
 # CSV columns written by the list --output flag (compatible with quarantine/unquarantine input)
 LIST_CSV_FIELDNAMES = [
@@ -334,6 +436,17 @@ def resolve_row(row):
     identity = row["resourceId"]
     scope = row["scope"]
 
+    # Reject malformed ARNs / wrong-type identifiers before any lookup or mutation.
+    # A value that starts with "arn:" must be a well-formed identity ARN, and a
+    # legitimate bare identity name never contains a colon (an srn:... value would).
+    if identity.startswith("arn:"):
+        if not is_valid_identity_arn(identity):
+            logger.warning(f"Line {lineno}: invalid ARN '{identity}' — skipping")
+            return None
+    elif ":" in identity:
+        logger.warning(f"Line {lineno}: '{identity}' is not a valid AWS ARN or identity name — skipping")
+        return None
+
     # Bare name with no scope — can't extract an account, so search IdentitiesInQuarantine
     # across all scopes and use the result to fill everything in.
     if not identity.startswith("arn:") and not scope:
@@ -364,6 +477,9 @@ def resolve_row(row):
                 "name": identity,
                 "account": item["scope"].split("/")[3] if len(item["scope"].split("/")) >= 4 else "",
             }
+        if not is_valid_identity_arn(result["resourceId"]):
+            logger.warning(f"Line {lineno}: resolved identity '{result['resourceId']}' is not a valid ARN — skipping")
+            return None
         row["resourceId"] = result["resourceId"]
         row["scope"] = result["scope"]
         row["name"] = result["name"]
@@ -393,6 +509,10 @@ def resolve_row(row):
             return None
         identity = arn
         row["resourceId"] = identity
+
+    if not is_valid_identity_arn(identity):
+        logger.warning(f"Line {lineno}: resolved identity '{identity}' is not a valid ARN — skipping")
+        return None
 
     name = identity.rstrip("/").rsplit("/", 1)[-1]
 
@@ -591,13 +711,13 @@ def _render_table(table_rows, headers, output_file=None):
 def _write_csv(csv_rows, output_file):
     """Write list output rows to a CSV file."""
     with open(output_file, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=LIST_CSV_FIELDNAMES)
+        writer = csv.DictWriter(f, fieldnames=LIST_CSV_FIELDNAMES, quoting=csv.QUOTE_ALL)
         writer.writeheader()
         writer.writerows(_csv_safe_row(r) for r in csv_rows)
     logger.info(f"Wrote {len(csv_rows)} rows to {output_file}")
 
 
-def list_quarantined(scope_filter=None, days_quarantined=None, output_file=None):
+def list_quarantined(scope_filter=None, days_quarantined=None, output_file=None, name_re=None):
     """List identities currently in quarantine."""
     filters = {}
     if scope_filter:
@@ -613,6 +733,10 @@ def list_quarantined(scope_filter=None, days_quarantined=None, output_file=None)
         sys.exit(1)
 
     logger.info(f"API returned {total} quarantined identit{'y' if total == 1 else 'ies'}")
+
+    if name_re is not None:
+        items = [i for i in items if _safe_search(name_re, i.get("name", ""))]
+        logger.info(f"After --name-regex '{name_re.pattern}' filter: {len(items)} remain")
 
     if days_quarantined is not None:
         now_ms = datetime.now(timezone.utc).timestamp() * 1000
@@ -686,7 +810,13 @@ def _query_unused_identities(scope, threshold):
     return count, identities
 
 
-def list_zombies(scope_filter=None, days=None, output_file=None):
+def _identity_name(ident):
+    """Derive the bare identity name from a zombie/UnusedIdentities item."""
+    arn = ident.get("actorId", "")
+    return arn.rstrip("/").rsplit("/", 1)[-1] if arn else ident.get("actorName", "")
+
+
+def list_zombies(scope_filter=None, days=None, output_file=None, name_re=None):
     """List zombie (unused) identities."""
     if days is None:
         days = fetch_zombie_threshold()
@@ -713,6 +843,10 @@ def list_zombies(scope_filter=None, days=None, output_file=None):
 
     logger.info(f"Total: {len(identities)} identit{'y' if len(identities) == 1 else 'ies'}")
 
+    if name_re is not None:
+        identities = [i for i in identities if _safe_search(name_re, _identity_name(i))]
+        logger.info(f"After --name-regex '{name_re.pattern}' filter: {len(identities)} remain")
+
     if not identities:
         print("No zombie identities found.")
         return
@@ -726,7 +860,7 @@ def list_zombies(scope_filter=None, days=None, output_file=None):
         arn = ident.get("actorId", "")
         last_used_ms = ident.get("timestamp")
         scope_friendly = friendly.get(scope, scope)
-        name = arn.rstrip("/").rsplit("/", 1)[-1] if arn else ident.get("actorName", "")
+        name = _identity_name(ident)
         m = re.search(r"arn:[^:]+:[^:]+::(\d{12}):", arn)
         account = m.group(1) if m else ""
 
@@ -871,6 +1005,9 @@ examples:
   Quarantine identities scoped to a specific account:
     %(prog)s quarantine -c zombies.csv --scope 471112776591
 
+  Quarantine only identities whose name matches a regex (case-sensitive):
+    %(prog)s quarantine -c zombies.csv --name-regex '^svc-'
+
   Dry run to preview what would be quarantined:
     %(prog)s quarantine -c zombies.csv --dryrun
 
@@ -917,6 +1054,10 @@ csv file format (quarantine/unquarantine input):
         "--days", type=int, metavar="N",
         help="Only quarantine identities unused for >= N days (default: zombie_threshold_days from CPFConfigs)",
     )
+    q_parser.add_argument(
+        "--name-regex", metavar="PATTERN", dest="name_regex",
+        help="Only process identities whose name matches this regex (case-sensitive)",
+    )
     q_parser.add_argument("-n", "--dryrun", action="store_true", help="Preview actions without executing mutations")
 
     u_parser = subparsers.add_parser("unquarantine", help="Remove quarantine from identities in a CSV")
@@ -924,6 +1065,10 @@ csv file format (quarantine/unquarantine input):
     u_parser.add_argument(
         "-s", "--scope", metavar="SCOPE",
         help="Only process identities at this scope",
+    )
+    u_parser.add_argument(
+        "--name-regex", metavar="PATTERN", dest="name_regex",
+        help="Only process identities whose name matches this regex (case-sensitive)",
     )
     u_parser.add_argument("-n", "--dryrun", action="store_true", help="Preview actions without executing mutations")
 
@@ -936,6 +1081,10 @@ csv file format (quarantine/unquarantine input):
         "--days", type=int, metavar="N", dest="days_quarantined",
         help="Only show identities that have been quarantined for >= N days",
     )
+    lq_parser.add_argument(
+        "--name-regex", metavar="PATTERN", dest="name_regex",
+        help="Only show identities whose name matches this regex (case-sensitive)",
+    )
     lq_parser.add_argument("-o", "--output", metavar="FILE", help="Write results to a CSV file")
 
     lz_parser = subparsers.add_parser("list-zombies", help="List zombie (unused) identities")
@@ -947,9 +1096,15 @@ csv file format (quarantine/unquarantine input):
         "--days", type=int, metavar="N",
         help="Only show identities unused for >= N days (default: zombie_threshold_days from CPFConfigs)",
     )
+    lz_parser.add_argument(
+        "--name-regex", metavar="PATTERN", dest="name_regex",
+        help="Only show identities whose name matches this regex (case-sensitive)",
+    )
     lz_parser.add_argument("-o", "--output", metavar="FILE", help="Write results to a CSV file (compatible with quarantine input)")
 
     args = parser.parse_args()
+
+    name_re = compile_name_regex(getattr(args, "name_regex", None))
 
     if args.command in ("list-quarantined", "list-zombies"):
         scope_filter = None
@@ -958,9 +1113,9 @@ csv file format (quarantine/unquarantine input):
             if scope_filter is None:
                 sys.exit(1)
         if args.command == "list-zombies":
-            list_zombies(scope_filter=scope_filter, days=args.days, output_file=args.output)
+            list_zombies(scope_filter=scope_filter, days=args.days, output_file=args.output, name_re=name_re)
         else:
-            list_quarantined(scope_filter=scope_filter, days_quarantined=args.days_quarantined, output_file=args.output)
+            list_quarantined(scope_filter=scope_filter, days_quarantined=args.days_quarantined, output_file=args.output, name_re=name_re)
         return
 
     # quarantine / unquarantine
@@ -981,6 +1136,11 @@ csv file format (quarantine/unquarantine input):
 
     skipped = len(rows) - len(resolved)
     logger.info(f"Resolved {len(resolved)} identities" + (f" ({skipped} skipped)" if skipped else ""))
+
+    if name_re is not None:
+        before = len(resolved)
+        resolved = [r for r in resolved if _safe_search(name_re, r["name"])]
+        logger.info(f"Name filter '{name_re.pattern}': {len(resolved)} of {before} identities match")
 
     if args.scope:
         scope_filter = resolve_scope(args.scope)
